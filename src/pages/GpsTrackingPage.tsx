@@ -24,6 +24,8 @@ export default function GpsTrackingPage() {
   // the static REST snapshot automatically in mock mode / while offline,
   // since useFleetSocketEvent is simply a no-op subscription then.
   const [liveLocations, setLiveLocations] = useState<VehicleLocation[] | null>(null);
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string | null>(null);
+
   const locations = liveLocations ?? initialLocations ?? [];
 
   useFleetSocketEvent<VehicleLocation>('gps_update', (update) => {
@@ -61,33 +63,78 @@ export default function GpsTrackingPage() {
               </span>
             )}
           </div>
-          <FleetMap locations={locations} vehicles={vehicles ?? []} drivers={drivers ?? []} height="560px" />
+          <FleetMap
+            locations={locations}
+            vehicles={vehicles ?? []}
+            drivers={drivers ?? []}
+            height="560px"
+            selectedVehicleId={selectedVehicleId}
+          />
         </Card>
       </div>
 
       <Card>
         <CardHeader title="Vehicles in transit" subtitle={`${locations.length} reporting a live position`} />
+
         <ul className="space-y-3 max-h-[520px] overflow-y-auto">
           {locations.map((loc) => {
             const vehicle = vehicleById.get(loc.vehicleId);
-            const driver = vehicle?.assignedDriverId ? driverById.get(vehicle.assignedDriverId) : undefined;
+            const driver = vehicle?.assignedDriverId
+              ? driverById.get(vehicle.assignedDriverId)
+              : undefined;
+
             if (!vehicle) return null;
+
             return (
-              <li key={loc.vehicleId} className="pb-3 border-b border-border last:border-0 last:pb-0">
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-sm font-medium text-text-primary">{vehicle.plateNumber}</span>
-                  <Badge label={vehicle.status} tone={vehicleStatusTone(vehicle.status)} />
-                </div>
-                <p className="text-xs text-text-muted mb-1">{driver ? driver.name : 'Unassigned'}</p>
-                <div className="flex items-center gap-4 text-xs text-text-secondary">
-                  <span className="flex items-center gap-1"><Gauge size={12} /> {loc.speedKmh} km/h</span>
-                  <span className="flex items-center gap-1"><Navigation size={12} /> {loc.heading}°</span>
-                  <span className="text-text-muted">{timeAgo(loc.timestamp)}</span>
-                </div>
+              <li
+                key={loc.vehicleId}
+                className="pb-3 border-b border-border last:border-0 last:pb-0"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    console.log('Vehicle clicked:', loc.vehicleId);
+                    setSelectedVehicleId(loc.vehicleId);
+                  }}
+                  className={`w-full text-left rounded-lg p-2 transition-colors ${selectedVehicleId === loc.vehicleId
+                      ? 'bg-primary/10 ring-1 ring-primary'
+                      : 'hover:bg-surface-secondary'
+                    }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-sm font-medium text-text-primary">
+                      {vehicle.plateNumber}
+                    </span>
+
+                    <Badge
+                      label={vehicle.status}
+                      tone={vehicleStatusTone(vehicle.status)}
+                    />
+                  </div>
+
+                  <p className="text-xs text-text-muted mb-1">
+                    {driver ? driver.name : 'Unassigned'}
+                  </p>
+
+                  <div className="flex items-center gap-4 text-xs text-text-secondary">
+                    <span className="flex items-center gap-1">
+                      <Gauge size={12} /> {loc.speedKmh} km/h
+                    </span>
+
+                    <span className="flex items-center gap-1">
+                      <Navigation size={12} /> {loc.heading}°
+                    </span>
+
+                    <span className="text-text-muted">
+                      {timeAgo(loc.timestamp)}
+                    </span>
+                  </div>
+                </button>
               </li>
             );
           })}
         </ul>
+
       </Card>
     </div>
   );

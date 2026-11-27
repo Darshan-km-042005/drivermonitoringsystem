@@ -5,8 +5,17 @@ from app.api.deps import get_current_driver, get_db, require_fleet_admin
 from app.gps.simulator import record_position
 from app.models import Driver, GPSLocation, User, Vehicle
 from app.services.serializers import gps_to_dict
+from datetime import datetime, timezone
+from pydantic import BaseModel, Field
+from app.websocket.manager import manager
 
 router = APIRouter()
+
+class GPSUpdate(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+    speedKmh: float = Field(default=0, ge=0, le=250)
+    heading: float = Field(default=0, ge=0, le=360)
 
 # Vehicles with no live signal in the seed data (mirrors the frontend mock:
 # offline vehicles report no position).
@@ -76,3 +85,58 @@ def gps_locations_alias(db: Session = Depends(get_db), _admin: User = Depends(re
     """Alias matching the existing frontend gpsService.getVehicleLocations()
     call path (`/gps/locations`). Same data as GET /gps/vehicles."""
     return gps_all_vehicles(db)
+@router.post("/update")
+async def update_driver_location(
+    payload: GPSUpdate,
+    db: Session = Depends(get_db),
+    driver: Driver = Depends(get_current_driver),
+):
+    # Check vehicle assignment
+    if not driver.assigned_vehicle_id:
+        raise HTTPException(
+            status_code=404,
+            detail="No vehicle assigned to this driver"
+        )
+
+    vehicle = (
+        db.query(Vehicle)
+        .filter(Vehicle.id == driver.assigned_vehicle_id)
+        .first()
+    )
+
+    if not vehicle:
+        raise HTTPException(
+            status_code=404,
+            detail="Assigned vehicle not found"
+        )
+
+    # Save actual GPS coordinates
+    location = GPSLocation(
+        vehicle_id=vehicle.id,
+        latitude=payload.lat,
+        longitude=payload.lng,
+        speed_kmh=payload.speedKmh,
+        heading=payload.heading,
+        acceleration_ms2=0,
+        source="live",
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    db.add(location)
+    db.commit()
+    db.refresh(location)
+
+    # Broadcast to Fleet Manager dashboard
+    await manager.broadcast(
+        "gps_update",
+        gps_to_dict(location, vehicle.code)
+    )
+
+    return {
+        "message": "GPS updated successfully",
+        "driverId": driver.code,
+        "vehicleId": vehicle.code,
+        "latitude": location.latitude,
+        "longitude": location.longitude,
+        "source": "live"
+    }

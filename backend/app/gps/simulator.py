@@ -71,6 +71,9 @@ def record_position(db: Session, vehicle: Vehicle) -> GPSLocation:
         .first()
     )
     now = datetime.now(timezone.utc)
+    # Never replace a real GPS position with simulated coordinates
+    if recent and recent.source == "live":
+        return recent
     if recent and recent.timestamp.tzinfo is None:
         # SQLite strips tzinfo on round-trip; treat as UTC.
         recent_ts = recent.timestamp.replace(tzinfo=timezone.utc)

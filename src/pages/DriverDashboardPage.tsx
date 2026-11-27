@@ -1,10 +1,14 @@
+import { useEffect, useState } from 'react';
 import { useAsyncData } from '@/hooks/useAsyncData';
 import { useAuth } from '@/hooks/useAuth';
 import { getMyDriverProfile } from '@/services/api/driverService';
 import { getMyTrips } from '@/services/api/tripService';
 import { getMyIncidents } from '@/services/api/incidentService';
 import { getAssignedVehicle } from '@/services/api/vehicleService';
-import { getMyVehicleLocation } from '@/services/api/gpsService';
+import {
+  getMyVehicleLocation,
+  updateDriverGPSLocation,
+} from '@/services/api/gpsService';
 import { DriverProfilePanel } from '@/components/drivers/DriverProfilePanel';
 import { Card, CardHeader } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
@@ -23,6 +27,111 @@ export default function DriverDashboardPage() {
   const { data: incidents } = useAsyncData(() => getMyIncidents(), []);
   const { data: vehicle } = useAsyncData(() => getAssignedVehicle(), []);
   const { data: location, status: locationStatus } = useAsyncData(() => getMyVehicleLocation(), []);
+
+  const [gpsTrackingStatus, setGpsTrackingStatus] = useState(
+  'Waiting for driver profile'
+);
+
+const [gpsLastSentAt, setGpsLastSentAt] = useState<string | null>(null);
+
+
+useEffect(() => {
+  if (!driver) return;
+
+  // Live GPS requires the real backend
+  if (USE_MOCK_DATA) {
+    setGpsTrackingStatus('Mock mode - GPS disabled');
+    return;
+  }
+
+  // Verify vehicle assignment
+  if (!driver.assignedVehicleId) {
+    setGpsTrackingStatus('No vehicle assigned');
+    return;
+  }
+
+  // Check browser GPS support
+  if (!navigator.geolocation) {
+    setGpsTrackingStatus('GPS is not supported by this browser');
+    return;
+  }
+
+  let active = true;
+  let lastSentAt = 0;
+  let sending = false;
+
+  setGpsTrackingStatus('Waiting for location permission');
+
+  const watchId = navigator.geolocation.watchPosition(
+    async (position) => {
+      if (!active || sending) return;
+
+      const now = Date.now();
+
+      // Send at most one update every 5 seconds
+      if (now - lastSentAt < 5000) return;
+
+      sending = true;
+      lastSentAt = now;
+
+      const coords = position.coords;
+
+      try {
+        await updateDriverGPSLocation({
+          lat: coords.latitude,
+          lng: coords.longitude,
+          speedKmh: Math.min(
+            250,
+            Math.max(0, (coords.speed ?? 0) * 3.6)
+          ),
+          heading: Math.min(
+            360,
+            Math.max(0, coords.heading ?? 0)
+          ),
+        });
+
+        if (active) {
+          setGpsTrackingStatus('Tracking live');
+          setGpsLastSentAt(new Date().toLocaleTimeString());
+        }
+      } catch (error) {
+        if (active) {
+          setGpsTrackingStatus(
+            error instanceof Error
+              ? `Backend error: ${error.message}`
+              : 'Unable to send GPS location'
+          );
+        }
+      } finally {
+        sending = false;
+      }
+    },
+
+    (error) => {
+      if (!active) return;
+
+      if (error.code === error.PERMISSION_DENIED) {
+        setGpsTrackingStatus('Location permission denied');
+      } else if (error.code === error.POSITION_UNAVAILABLE) {
+        setGpsTrackingStatus('GPS position unavailable');
+      } else {
+        setGpsTrackingStatus('GPS request timed out');
+      }
+    },
+
+    {
+      enableHighAccuracy: true,
+      maximumAge: 5000,
+      timeout: 20000,
+    }
+  );
+
+  return () => {
+    active = false;
+    navigator.geolocation.clearWatch(watchId);
+  };
+}, [driver?.id, driver?.assignedVehicleId]);
+
 
   if (status === 'loading') return <LoadingState label="Loading your dashboard…" />;
   if (status === 'error') return <ErrorState message={error ?? 'Unable to load driver profile'} onRetry={refetch} />;
@@ -67,6 +176,17 @@ export default function DriverDashboardPage() {
 
           <Card>
             <CardHeader title="Assigned vehicle GPS" subtitle={location?.vehicleId ?? vehicle?.id ?? 'Current location'} />
+            <div className="mb-4 rounded-md bg-surface-secondary p-3">
+  <p className="text-sm font-medium text-text-primary">
+    GPS Tracking: {gpsTrackingStatus}
+  </p>
+
+  {gpsLastSentAt && (
+    <p className="text-xs text-text-muted mt-1">
+      Last location sent: {gpsLastSentAt}
+    </p>
+  )}
+</div>
             {location ? (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
                 <div><p className="text-xs text-text-muted">Latitude</p><p className="font-medium text-text-primary">{location.lat.toFixed(5)}</p></div>
