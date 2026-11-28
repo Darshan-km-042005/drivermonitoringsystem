@@ -1,4 +1,4 @@
-import type { VehicleLocation } from '@/types';
+import type { DriverGPSConfig, DriverGPSUpdate, DriverGPSUpdateResult, VehicleLocation } from '@/types';
 import { mockVehicleLocations } from '@/mock/gps.mock';
 import { USE_MOCK_DATA, mockDelay } from '../config';
 import { apiClient } from './client';
@@ -7,6 +7,7 @@ export async function getVehicleLocations(): Promise<VehicleLocation[]> {
   if (USE_MOCK_DATA) return mockDelay(mockVehicleLocations);
   return apiClient.get<VehicleLocation[]>('/gps/locations');
 }
+
 export async function getMyVehicleLocation(): Promise<VehicleLocation | undefined> {
   if (USE_MOCK_DATA) return mockDelay(mockVehicleLocations[0]);
   try {
@@ -17,31 +18,23 @@ export async function getMyVehicleLocation(): Promise<VehicleLocation | undefine
   }
 }
 
-export interface DriverGPSUpdate {
+export function updateMyGPSLocation(update: DriverGPSUpdate): Promise<DriverGPSUpdateResult> {
+  return apiClient.post<DriverGPSUpdateResult>('/gps/my-location', update);
+}
+
+export function getDriverGPSConfig(): Promise<DriverGPSConfig> {
+  return apiClient.get<DriverGPSConfig>('/gps/config');
+}
+
+
+/** Compatibility helper for clients using the GPS payload shape from ZIP 2. */
+export function updateDriverGPSLocation(update: {
   lat: number;
   lng: number;
   speedKmh: number;
   heading: number;
-}
-
-export interface DriverGPSResponse {
-  message: string;
-  driverId: string;
-  vehicleId: string;
-  latitude: number;
-  longitude: number;
-  source: string;
-}
-
-export async function updateDriverGPSLocation(
-  location: DriverGPSUpdate
-): Promise<DriverGPSResponse> {
-  if (USE_MOCK_DATA) {
-    throw new Error('Live GPS requires backend mode.');
-  }
-
-  return apiClient.post<DriverGPSResponse>(
-    '/gps/update',
-    location
-  );
+  accuracyM?: number;
+  timestamp?: string;
+}): Promise<DriverGPSUpdateResult> {
+  return apiClient.post<DriverGPSUpdateResult>('/gps/update', update);
 }

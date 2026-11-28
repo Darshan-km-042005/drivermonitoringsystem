@@ -1,29 +1,129 @@
+import math
+from datetime import datetime, timedelta, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_driver, get_db, require_fleet_admin
+from app.core.config import settings
 from app.gps.simulator import record_position
 from app.models import Driver, GPSLocation, User, Vehicle
+from app.schemas.gps import DriverGPSUpdateIn
 from app.services.serializers import gps_to_dict
-from datetime import datetime, timezone
-from pydantic import BaseModel, Field
 from app.websocket.manager import manager
 
 router = APIRouter()
 
-class GPSUpdate(BaseModel):
+
+class GPSUpdateCompat(BaseModel):
+    """Payload shape used by the second ZIP's driver GPS uploader."""
     lat: float = Field(ge=-90, le=90)
     lng: float = Field(ge=-180, le=180)
     speedKmh: float = Field(default=0, ge=0, le=250)
     heading: float = Field(default=0, ge=0, le=360)
+    accuracyM: float = Field(default=100, gt=0, le=10000)
+    timestamp: datetime | None = None
 
 # Vehicles with no live signal in the seed data (mirrors the frontend mock:
 # offline vehicles report no position).
 _NO_SIGNAL_STATUSES = {"offline"}
 
 
+@router.get("/config")
+def gps_driver_config(_driver: Driver = Depends(get_current_driver)):
+    """Return update policy to a signed-in driver without requesting location permission."""
+    return {
+        "updateIntervalSeconds": settings.gps_update_interval_seconds,
+        "minimumIntervalSeconds": settings.gps_min_server_interval_seconds,
+        "minMovementMeters": settings.gps_min_update_distance_meters,
+        "staleAfterSeconds": settings.gps_stale_after_seconds,
+        "maxAccuracyMeters": settings.gps_max_accuracy_meters,
+    }
+
+
 def _trackable_vehicles(db: Session) -> list[Vehicle]:
     return [v for v in db.query(Vehicle).all() if v.status not in _NO_SIGNAL_STATUSES]
+
+
+def _latest_location(db: Session, vehicle: Vehicle, source: str | None = None) -> GPSLocation | None:
+    query = db.query(GPSLocation).filter(GPSLocation.vehicle_id == vehicle.id)
+    if source:
+        query = query.filter(GPSLocation.source == source)
+    return query.order_by(GPSLocation.timestamp.desc()).first()
+
+
+def _visible_location(db: Session, vehicle: Vehicle) -> GPSLocation | None:
+    latest = _latest_location(db, vehicle)
+    if latest and latest.source == "live":
+        return latest  # Keep disconnected devices visible as stale, never replace with a simulated point.
+    if settings.gps_mode.strip().lower() == "simulation":
+        return record_position(db, vehicle)
+    return None
+
+
+def _distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius_m = 6_371_000
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi, d_lam = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(d_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lam / 2) ** 2
+    return 2 * radius_m * math.asin(math.sqrt(min(1.0, a)))
+
+
+@router.post("/my-location")
+async def gps_update_my_location(
+    payload: DriverGPSUpdateIn,
+    db: Session = Depends(get_db),
+    driver: Driver = Depends(get_current_driver),
+):
+    """Persist a location only for this authenticated driver's current vehicle."""
+    if not driver.assigned_vehicle_id:
+        raise HTTPException(status_code=409, detail="No vehicle is assigned to this driver")
+    vehicle = db.query(Vehicle).filter(Vehicle.id == driver.assigned_vehicle_id).first()
+    if not vehicle:
+        raise HTTPException(status_code=409, detail="Assigned vehicle was not found")
+    if payload.accuracy > settings.gps_max_accuracy_meters:
+        raise HTTPException(status_code=422, detail="GPS accuracy exceeds the configured maximum")
+
+    now = datetime.now(timezone.utc)
+    client_timestamp = payload.timestamp.astimezone(timezone.utc)
+    if client_timestamp < now - timedelta(minutes=2) or client_timestamp > now + timedelta(seconds=30):
+        raise HTTPException(status_code=422, detail="GPS timestamp is outside the allowed time window")
+
+    previous = _latest_location(db, vehicle, source="live")
+    if previous:
+        previous_ts = previous.timestamp if previous.timestamp.tzinfo else previous.timestamp.replace(tzinfo=timezone.utc)
+        age = (now - previous_ts).total_seconds()
+        moved = _distance_meters(previous.latitude, previous.longitude, payload.latitude, payload.longitude)
+        if age < settings.gps_min_server_interval_seconds:
+            return {"accepted": False, "reason": "minimum update interval", "retryAfterSeconds": round(settings.gps_min_server_interval_seconds - age, 2)}
+        uncertainty_distance = max(previous.accuracy_m or 0.0, payload.accuracy)
+        movement_threshold = max(settings.gps_min_update_distance_meters, uncertainty_distance)
+        if age < settings.gps_update_interval_seconds and moved < movement_threshold:
+            return {"accepted": False, "reason": "below movement threshold", "retryAfterSeconds": round(settings.gps_update_interval_seconds - age, 2)}
+        if client_timestamp <= previous_ts:
+            raise HTTPException(status_code=422, detail="GPS timestamp must be newer than the last accepted update")
+
+    location = GPSLocation(
+        vehicle_id=vehicle.id,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        accuracy_m=payload.accuracy,
+        speed_kmh=round(payload.speed * 3.6, 2) if payload.speed is not None else 0.0,
+        heading=payload.heading if payload.heading is not None else 0.0,
+        reported_speed_kmh=round(payload.speed * 3.6, 2) if payload.speed is not None else None,
+        reported_heading=payload.heading,
+        acceleration_ms2=0.0,
+        source="live",
+        timestamp=client_timestamp,
+    )
+    db.add(location)
+    db.commit()
+    db.refresh(location)
+
+    event = gps_to_dict(location, vehicle.code, driver.code)
+    await manager.broadcast("gps_update", event)
+    return {"accepted": True, "location": event}
 
 
 @router.get("/my-vehicle")
@@ -39,17 +139,21 @@ def gps_my_vehicle(
         raise HTTPException(status_code=404, detail="Assigned vehicle was not found")
     if vehicle.status in _NO_SIGNAL_STATUSES:
         raise HTTPException(status_code=404, detail="Assigned vehicle has no live GPS signal")
-    loc = record_position(db, vehicle)
-    return gps_to_dict(loc, vehicle.code)
+    loc = _visible_location(db, vehicle)
+    if not loc:
+        raise HTTPException(status_code=404, detail="No GPS position is available")
+    return gps_to_dict(loc, vehicle.code, driver.code if loc.source == "live" else None)
 
 
 @router.get("/vehicles")
 def gps_all_vehicles(db: Session = Depends(get_db), _admin: User = Depends(require_fleet_admin)):
-    """Current simulated position for every trackable vehicle."""
+    """Current live position when available, else labeled simulation per GPS_MODE."""
     result = []
     for vehicle in _trackable_vehicles(db):
-        loc = record_position(db, vehicle)
-        result.append(gps_to_dict(loc, vehicle.code))
+        loc = _visible_location(db, vehicle)
+        if loc:
+            assigned_driver = vehicle.assigned_driver.code if vehicle.assigned_driver else None
+            result.append(gps_to_dict(loc, vehicle.code, assigned_driver if loc.source == "live" else None))
     return result
 
 
@@ -60,7 +164,9 @@ def gps_one_vehicle(vehicle_code: str, db: Session = Depends(get_db), _admin: Us
         raise HTTPException(status_code=404, detail=f"Vehicle '{vehicle_code}' not found")
     if vehicle.status in _NO_SIGNAL_STATUSES:
         raise HTTPException(status_code=404, detail=f"Vehicle '{vehicle_code}' has no live GPS signal")
-    loc = record_position(db, vehicle)
+    loc = _visible_location(db, vehicle)
+    if not loc:
+        raise HTTPException(status_code=404, detail=f"Vehicle '{vehicle_code}' has no GPS position")
     return gps_to_dict(loc, vehicle.code)
 
 
@@ -85,58 +191,26 @@ def gps_locations_alias(db: Session = Depends(get_db), _admin: User = Depends(re
     """Alias matching the existing frontend gpsService.getVehicleLocations()
     call path (`/gps/locations`). Same data as GET /gps/vehicles."""
     return gps_all_vehicles(db)
+
+
 @router.post("/update")
-async def update_driver_location(
-    payload: GPSUpdate,
+async def gps_update_compat(
+    payload: GPSUpdateCompat,
     db: Session = Depends(get_db),
     driver: Driver = Depends(get_current_driver),
 ):
-    # Check vehicle assignment
-    if not driver.assigned_vehicle_id:
-        raise HTTPException(
-            status_code=404,
-            detail="No vehicle assigned to this driver"
-        )
+    """Compatibility endpoint for the GPS payload used in ZIP 2.
 
-    vehicle = (
-        db.query(Vehicle)
-        .filter(Vehicle.id == driver.assigned_vehicle_id)
-        .first()
-    )
-
-    if not vehicle:
-        raise HTTPException(
-            status_code=404,
-            detail="Assigned vehicle not found"
-        )
-
-    # Save actual GPS coordinates
-    location = GPSLocation(
-        vehicle_id=vehicle.id,
+    It deliberately reuses /my-location validation so the compatibility path
+    cannot bypass assignment checks, accuracy limits, timestamp checks, or
+    server-side rate/movement limits.
+    """
+    normalized = DriverGPSUpdateIn(
         latitude=payload.lat,
         longitude=payload.lng,
-        speed_kmh=payload.speedKmh,
+        accuracy=payload.accuracyM,
+        speed=payload.speedKmh / 3.6,
         heading=payload.heading,
-        acceleration_ms2=0,
-        source="live",
-        timestamp=datetime.now(timezone.utc),
+        timestamp=payload.timestamp or datetime.now(timezone.utc),
     )
-
-    db.add(location)
-    db.commit()
-    db.refresh(location)
-
-    # Broadcast to Fleet Manager dashboard
-    await manager.broadcast(
-        "gps_update",
-        gps_to_dict(location, vehicle.code)
-    )
-
-    return {
-        "message": "GPS updated successfully",
-        "driverId": driver.code,
-        "vehicleId": vehicle.code,
-        "latitude": location.latitude,
-        "longitude": location.longitude,
-        "source": "live"
-    }
+    return await gps_update_my_location(normalized, db, driver)

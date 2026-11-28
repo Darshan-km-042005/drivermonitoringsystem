@@ -6,8 +6,8 @@ base point. Every reading this module produces is persisted to the
 `gps_locations` table with `source="simulation"` so it is never
 indistinguishable from a real GPS ingestion pipeline in the data itself.
 
-Real hardware/device integration (GPS_MODE=live) is NOT implemented — see
-README "GPS Tracking" section for what that would require.
+Browser positions are ingested separately by the authenticated /gps/my-location
+endpoint. GPS_MODE=live disables this simulator as a fallback.
 """
 
 import math
@@ -71,9 +71,6 @@ def record_position(db: Session, vehicle: Vehicle) -> GPSLocation:
         .first()
     )
     now = datetime.now(timezone.utc)
-    # Never replace a real GPS position with simulated coordinates
-    if recent and recent.source == "live":
-        return recent
     if recent and recent.timestamp.tzinfo is None:
         # SQLite strips tzinfo on round-trip; treat as UTC.
         recent_ts = recent.timestamp.replace(tzinfo=timezone.utc)

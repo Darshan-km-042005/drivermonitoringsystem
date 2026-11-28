@@ -29,10 +29,12 @@ dist-ssr
 backend/.env
 
 # Database backups and scratch files
-backend/*.db
 *.bak
 *.bak_*
 *.db.bak*
+backend/*.db
+backend/*.pt
+backend/*.task
 
 *.backup*
 *.backup_*
